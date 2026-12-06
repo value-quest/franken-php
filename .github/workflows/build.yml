@@ -27,7 +27,18 @@ jobs:
       - name: Get latest FrankenPHP release
         id: get-latest
         run: |
-          LATEST_VERSION=$(curl -s https://api.github.com/repos/php/frankenphp/releases/latest | jq -r '.tag_name' | sed 's/v//')
+          set -euo pipefail
+          LATEST_VERSION=$(curl -fsSL --retry 3 --retry-delay 5 \
+            -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+            -H "Accept: application/vnd.github+json" \
+            https://api.github.com/repos/php/frankenphp/releases/latest | \
+            jq -er '.tag_name | ltrimstr("v")')
+
+          if [[ ! "$LATEST_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid FrankenPHP version resolved: '$LATEST_VERSION'" >&2
+            exit 1
+          fi
+
           echo "latest_version=$LATEST_VERSION" >> $GITHUB_OUTPUT
 
       - name: Check if new version exists
@@ -45,13 +56,21 @@ jobs:
       - name: Get latest PHP 8.4 and 8.5 versions
         id: get-php-versions
         run: |
-          PHP84_LATEST=$(curl -s "https://api.github.com/repos/php/php-src/tags?per_page=100" \
-            -H "Authorization: token ${{ secrets.GITHUB_TOKEN }}" | \
-            jq -r '[.[] | select(.name | test("^php-8\\.4\\.[0-9]+$"))] | first | .name | ltrimstr("php-")')
+          set -euo pipefail
+          PHP_TAGS=$(curl -fsSL --retry 3 --retry-delay 5 \
+            -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/php/php-src/tags?per_page=100")
 
-          PHP85_LATEST=$(curl -s "https://api.github.com/repos/php/php-src/tags?per_page=100" \
-            -H "Authorization: token ${{ secrets.GITHUB_TOKEN }}" | \
-            jq -r '[.[] | select(.name | test("^php-8\\.5\\.[0-9]+$"))] | first | .name | ltrimstr("php-")')
+          PHP84_LATEST=$(jq -er '[.[] | select(.name | test("^php-8\\.4\\.[0-9]+$"))] | first | .name | ltrimstr("php-")' <<< "$PHP_TAGS")
+          PHP85_LATEST=$(jq -er '[.[] | select(.name | test("^php-8\\.5\\.[0-9]+$"))] | first | .name | ltrimstr("php-")' <<< "$PHP_TAGS")
+
+          for ver in "$PHP84_LATEST" "$PHP85_LATEST"; do
+            if [[ ! "$ver" =~ ^8\.[45]\.[0-9]+$ ]]; then
+              echo "Invalid PHP version resolved: '$ver'" >&2
+              exit 1
+            fi
+          done
 
           echo "php84_latest=$PHP84_LATEST" >> $GITHUB_OUTPUT
           echo "php85_latest=$PHP85_LATEST" >> $GITHUB_OUTPUT
@@ -141,9 +160,11 @@ jobs:
 
       - name: Download PHP source
         run: |
+          set -euo pipefail
           mkdir -p php-${PHP_VERSION}
-          curl -L "https://github.com/php/php-src/archive/refs/tags/php-${PHP_VERSION}.tar.gz" \
-            -H "Authorization: token ${{ secrets.GITHUB_TOKEN }}" | \
+          curl -fsSL --retry 3 --retry-delay 5 \
+            -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+            "https://github.com/php/php-src/archive/refs/tags/php-${PHP_VERSION}.tar.gz" | \
             tar xz --strip-components=1 -C php-${PHP_VERSION}
 
       - name: Build PHP
@@ -211,7 +232,11 @@ jobs:
 
       - name: Download FrankenPHP
         run: |
-          curl -L https://github.com/php/frankenphp/archive/refs/tags/v${FRANKENPHP_VERSION}.tar.gz | tar xz
+          set -euo pipefail
+          curl -fsSL --retry 3 --retry-delay 5 \
+            -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+            "https://github.com/php/frankenphp/archive/refs/tags/v${FRANKENPHP_VERSION}.tar.gz" | \
+            tar xz
 
       # setup-go sets GOTOOLCHAIN=local, so install the version FrankenPHP requires
       - name: Set up Go
