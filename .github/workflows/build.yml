@@ -6,24 +6,27 @@ on:
   pull_request:
     branches: [ main ]
   workflow_dispatch:
+    inputs:
+      macos:
+        description: Also build and release macOS (darwin amd64/arm64)
+        type: boolean
+        default: true
   schedule:
     - cron: '0 0 * * *'
 
 jobs:
   check-new-release:
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
     outputs:
       latest_version: ${{ steps.get-latest.outputs.latest_version }}
-      has_new_version: ${{ steps.check-new.outputs.has_new_version }}
+      should_build: ${{ steps.check-published.outputs.should_build }}
+      targets: ${{ steps.targets.outputs.targets }}
       php84_latest: ${{ steps.get-php-versions.outputs.php84_latest }}
       php85_latest: ${{ steps.get-php-versions.outputs.php85_latest }}
 
     steps:
-      - name: Get current FrankenPHP version
-        id: get-current
-        run: |
-          echo "current_version=1.4.0" >> $GITHUB_OUTPUT
-
       - name: Get latest FrankenPHP release
         id: get-latest
         run: |
@@ -40,18 +43,6 @@ jobs:
           fi
 
           echo "latest_version=$LATEST_VERSION" >> $GITHUB_OUTPUT
-
-      - name: Check if new version exists
-        id: check-new
-        run: |
-          CURRENT_VERSION="${{ steps.get-current.outputs.current_version }}"
-          LATEST_VERSION="${{ steps.get-latest.outputs.latest_version }}"
-
-          if [ "$CURRENT_VERSION" != "$LATEST_VERSION" ]; then
-            echo "has_new_version=true" >> $GITHUB_OUTPUT
-          else
-            echo "has_new_version=false" >> $GITHUB_OUTPUT
-          fi
 
       - name: Get latest PHP 8.4 and 8.5 versions
         id: get-php-versions
@@ -75,8 +66,56 @@ jobs:
           echo "php84_latest=$PHP84_LATEST" >> $GITHUB_OUTPUT
           echo "php85_latest=$PHP85_LATEST" >> $GITHUB_OUTPUT
 
+      # The nightly run only builds when the release for the latest FrankenPHP
+      # version is missing or its versions.json lists older PHP versions.
+      # Pushes, pull requests and manual runs always build.
+      - name: Check whether these versions are already released
+        id: check-published
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FRANKENPHP_VERSION: ${{ steps.get-latest.outputs.latest_version }}
+          PHP84_VERSION: ${{ steps.get-php-versions.outputs.php84_latest }}
+          PHP85_VERSION: ${{ steps.get-php-versions.outputs.php85_latest }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" != schedule ]; then
+            echo "should_build=true" >> $GITHUB_OUTPUT
+            exit 0
+          fi
+
+          PUBLISHED="$RUNNER_TEMP/versions.json"
+          if gh release download "v$FRANKENPHP_VERSION" --repo "$GITHUB_REPOSITORY" \
+               --pattern versions.json --output "$PUBLISHED" --clobber \
+            && jq -e --arg f "$FRANKENPHP_VERSION" --arg a "$PHP84_VERSION" --arg b "$PHP85_VERSION" \
+               '.frankenphp == $f and .php84 == $a and .php85 == $b' "$PUBLISHED" >/dev/null; then
+            echo "FrankenPHP $FRANKENPHP_VERSION with PHP $PHP84_VERSION and $PHP85_VERSION is already released"
+            echo "should_build=false" >> $GITHUB_OUTPUT
+          else
+            echo "New versions: FrankenPHP $FRANKENPHP_VERSION, PHP $PHP84_VERSION and $PHP85_VERSION"
+            echo "should_build=true" >> $GITHUB_OUTPUT
+          fi
+
+      # macOS runner minutes cost ~10x Linux, so only manual runs build macOS,
+      # when asked. Automatic runs keep the Linux archives current.
+      - name: Select build targets
+        id: targets
+        env:
+          MACOS_INPUT: ${{ inputs.macos }}
+        run: |
+          TARGETS='[
+            { "os": "linux", "arch": "amd64", "runner": "ubuntu-24.04", "node": "x64" },
+            { "os": "linux", "arch": "arm64", "runner": "ubuntu-24.04-arm", "node": "arm64" }'
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] && [ "$MACOS_INPUT" = true ]; then
+            TARGETS+=',
+            { "os": "darwin", "arch": "amd64", "runner": "macos-15-intel", "node": "x64" },
+            { "os": "darwin", "arch": "arm64", "runner": "macos-15", "node": "arm64" }'
+          fi
+          TARGETS+=']'
+          echo "targets=$(jq -c . <<< "$TARGETS")" >> $GITHUB_OUTPUT
+          jq . <<< "$TARGETS"
+
   build-php:
     needs: check-new-release
+    if: needs.check-new-release.outputs.should_build == 'true'
     runs-on: ${{ matrix.target.runner }}
     permissions:
       contents: write
@@ -84,11 +123,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target:
-          - { os: 'linux', arch: 'amd64', runner: 'ubuntu-24.04', node: 'x64' }
-          - { os: 'linux', arch: 'arm64', runner: 'ubuntu-24.04-arm', node: 'arm64' }
-          - { os: 'darwin', arch: 'amd64', runner: 'macos-15-intel', node: 'x64' }
-          - { os: 'darwin', arch: 'arm64', runner: 'macos-15', node: 'arm64' }
+        target: ${{ fromJSON(needs.check-new-release.outputs.targets) }}
         php:
           - { version: '${{ needs.check-new-release.outputs.php84_latest }}', short: 'php84', minor: '8.4' }
           - { version: '${{ needs.check-new-release.outputs.php85_latest }}', short: 'php85', minor: '8.5' }
@@ -487,7 +522,10 @@ jobs:
 
   create-release:
     needs: [check-new-release, build-php]
-    if: ${{ always() && needs.build-php.result == 'success' }}
+    # Only main publishes: pull requests and manual runs on other branches just build.
+    if: >-
+      ${{ always() && needs.build-php.result == 'success'
+          && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -508,10 +546,17 @@ jobs:
           mkdir -p release-files
           find release-artifacts -name "*.tar.gz" -exec mv {} release-files/ \;
           # machine-readable versions, e.g. for 'igor update': the archives are
-          # re-uploaded into the same release on every run, so tools compare these
-          jq -n --arg frankenphp "$FRANKENPHP_VERSION" --arg php84 "$PHP84_VERSION" --arg php85 "$PHP85_VERSION" \
-            '{frankenphp: $frankenphp, php84: $php84, php85: $php85}' > release-files/versions.json
-          cat release-files/versions.json
+          # re-uploaded into the same release on every run, so tools compare these.
+          # versions.json describes the Linux archives; the macOS ones are only
+          # built on manual runs and can lag behind, so they get their own file,
+          # written only when this run built them.
+          VERSIONS=$(jq -n --arg frankenphp "$FRANKENPHP_VERSION" --arg php84 "$PHP84_VERSION" --arg php85 "$PHP85_VERSION" \
+            '{frankenphp: $frankenphp, php84: $php84, php85: $php85}')
+          echo "$VERSIONS" > release-files/versions.json
+          if ls release-files/frankenphp-darwin-*.tar.gz >/dev/null 2>&1; then
+            echo "$VERSIONS" > release-files/versions-darwin.json
+          fi
+          cat release-files/versions*.json
           ls -la release-files/
         env:
           PHP84_VERSION: ${{ needs.check-new-release.outputs.php84_latest }}
@@ -529,7 +574,7 @@ jobs:
           body: |
             FrankenPHP v${{ env.FRANKENPHP_VERSION }} with PHP ${{ needs.check-new-release.outputs.php84_latest }} and PHP ${{ needs.check-new-release.outputs.php85_latest }}.
 
-            The archives are rebuilt and replaced daily; `versions.json` lists the versions they contain.
+            The Linux archives are rebuilt and replaced when a new PHP or FrankenPHP version is released; `versions.json` lists the versions they contain. The macOS (`darwin`) archives are only rebuilt on demand and can be older or missing; `versions-darwin.json` lists theirs.
 
             ## Downloads
 
