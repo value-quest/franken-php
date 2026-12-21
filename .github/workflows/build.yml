@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       macos:
-        description: Also build and release macOS (darwin amd64/arm64)
+        description: Also build and release macOS (darwin arm64, Apple Silicon)
         type: boolean
         default: true
   schedule:
@@ -106,7 +106,6 @@ jobs:
             { "os": "linux", "arch": "arm64", "runner": "ubuntu-24.04-arm", "node": "arm64" }'
           if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] && [ "$MACOS_INPUT" = true ]; then
             TARGETS+=',
-            { "os": "darwin", "arch": "amd64", "runner": "macos-15-intel", "node": "x64" },
             { "os": "darwin", "arch": "arm64", "runner": "macos-15", "node": "arm64" }'
           fi
           TARGETS+=']'
@@ -150,10 +149,9 @@ jobs:
             libzip-dev libpng-dev libjpeg-dev libfreetype6-dev \
             libicu-dev libxslt1-dev sqlite3 zip unzip git python3-dev
 
-      # PHP goes to its own prefix: the runner image has a Homebrew PHP, and
-      # /usr/local is Homebrew's prefix on Intel. Keg-only formulas need their
-      # pkg-config paths; the GitHub tarball has no generated parsers, which
-      # needs a newer bison than macOS ships.
+      # PHP goes to its own prefix: the runner image has a Homebrew PHP. Keg-only
+      # formulas need their pkg-config paths; the GitHub tarball has no generated
+      # parsers, which needs a newer bison than macOS ships.
       - name: Install build dependencies (macOS)
         if: runner.os == 'macOS'
         env:
@@ -582,12 +580,10 @@ jobs:
             - `frankenphp-linux-amd64-php85.tar.gz`
             - `frankenphp-linux-arm64-php84.tar.gz`
             - `frankenphp-linux-arm64-php85.tar.gz`
-            - `frankenphp-darwin-amd64-php84.tar.gz`
-            - `frankenphp-darwin-amd64-php85.tar.gz`
             - `frankenphp-darwin-arm64-php84.tar.gz`
             - `frankenphp-darwin-arm64-php85.tar.gz`
 
-            Pick `linux` or `darwin` (macOS), and `amd64` or `arm64` to match `uname -m` (`x86_64` / `aarch64` or `arm64`).
+            On Linux, pick `amd64` or `arm64` to match `uname -m` (`x86_64` / `aarch64`). The macOS (`darwin`) archives are for Apple Silicon only.
 
             On macOS, download with `curl` or `gh`, or after a browser download run `xattr -dr com.apple.quarantine .` in the extracted directory: the binaries are only ad-hoc signed.
 
